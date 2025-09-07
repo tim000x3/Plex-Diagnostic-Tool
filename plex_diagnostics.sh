@@ -549,10 +549,10 @@ LOAD_AVG=$(uptime | awk -F'load average:' '{print $2}')
 echo "Load averages: $LOAD_AVG" >> "$ANALYSIS_FILE"
 
 # Check for zombie processes
-ZOMBIES=$(ps aux | grep -c " Z ")
+ZOMBIES=$(ps aux | grep " Z " | grep -v grep | wc -l)
 if [ "$ZOMBIES" -gt 0 ]; then
     echo "⚠️  Found $ZOMBIES zombie processes" | tee -a "$ANALYSIS_FILE"
-    ps aux | grep " Z " >> "$ANALYSIS_FILE"
+    ps aux | grep " Z " | grep -v grep >> "$ANALYSIS_FILE"
     ISSUES_FOUND=1
 fi
 
