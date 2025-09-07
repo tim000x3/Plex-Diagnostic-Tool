@@ -25,7 +25,7 @@ else
 FROM alpine:latest
 RUN apk add --no-cache \
     bash docker-cli grep gawk coreutils procps \
-    util-linux bc strace net-tools findutils \
+    util-linux bc strace net-tools iproute2 findutils \
     tar gzip curl jq
 WORKDIR /diagnostics
 DOCKERFILE_END
@@ -41,7 +41,8 @@ DOCKERFILE_END
     echo "Running diagnostics in container..."
     
     # Run this script inside the container with all necessary mounts
-    docker run --rm \
+    # Need --privileged to read kernel logs (dmesg) for crash detection
+    docker run --rm --privileged \
         -e INSIDE_DIAGNOSTIC_CONTAINER=true \
         -e PLEX_CONTAINER="${PLEX_CONTAINER:-plex}" \
         -v /var/run/docker.sock:/var/run/docker.sock:ro \
@@ -126,16 +127,104 @@ else
     fi
 fi
 
+# Comprehensive pre-flight checks
+echo ""
+echo "=== Pre-flight Verification ==="
+
+# Track what's available
+HAVE_DMESG=false
+HAVE_HOST_LOGS=false
+HAVE_GPU=false
+HAVE_NETSTAT=false
+HAVE_MOUNTS=false
+
+# First verify our diagnostic container has required tools
+echo -n "Checking diagnostic container tools... "
+MISSING_TOOLS=""
+for tool in docker grep awk tar gzip; do
+    if ! which $tool >/dev/null 2>&1; then
+        MISSING_TOOLS="$MISSING_TOOLS $tool"
+    fi
+done
+if [ -n "$MISSING_TOOLS" ]; then
+    echo "FAILED"
+    echo "ERROR: Missing critical tools in diagnostic container:$MISSING_TOOLS"
+    echo "Container build may have failed. Exiting."
+    exit 1
+else
+    echo "OK"
+fi
+
+# Check dmesg access (should work since we're running with --privileged)
+echo -n "Checking kernel log access (dmesg)... "
+if dmesg | head -1 >/dev/null 2>&1; then
+    echo "OK"
+    HAVE_DMESG=true
+else
+    echo "FAILED"
+    echo "ERROR: Cannot access kernel logs despite --privileged flag"
+    echo "This is critical for crash detection. Exiting."
+    rm -rf "$OUTPUT_DIR" 2>/dev/null
+    exit 1
+fi
+
 # Check host logs access
 echo -n "Checking host logs access... "
 if [ -d "/hostlogs" ]; then
     if [ -r "/hostlogs/syslog" ] || [ -r "/hostlogs/messages" ]; then
         echo "OK"
+        HAVE_HOST_LOGS=true
     else
         echo "WARNING - Directory mounted but no readable logs"
     fi
 else
-    echo "WARNING - Host logs not mounted"
+    echo "WARNING - Host logs not mounted (mount with -v /var/log:/hostlogs:ro)"
+fi
+
+# Check container exec
+echo -n "Checking container exec access... "
+if docker exec $CONTAINER_NAME echo "test" >/dev/null 2>&1; then
+    echo "OK"
+else
+    echo "FAILED - Cannot exec into container '$CONTAINER_NAME'"
+    echo "Verify container is running: docker ps | grep $CONTAINER_NAME"
+    exit 1
+fi
+
+# Verify network tools actually installed
+echo -n "Checking network tools... "
+if which netstat >/dev/null 2>&1 || which ss >/dev/null 2>&1; then
+    echo "OK ($(which netstat >/dev/null 2>&1 && echo -n 'netstat '; which ss >/dev/null 2>&1 && echo -n 'ss'))"
+    HAVE_NETSTAT=true
+else
+    echo "FAILED"
+    echo "ERROR: Network tools not found in diagnostic container"
+    echo "This indicates a build problem. Exiting."
+    rm -rf "$OUTPUT_DIR" 2>/dev/null
+    exit 1
+fi
+
+# Check GPU device access
+echo -n "Checking GPU device access... "
+if docker exec $CONTAINER_NAME ls /dev/dri >/dev/null 2>&1; then
+    echo "OK"
+    HAVE_GPU=true
+else
+    echo "Not found (normal if no GPU transcoding)"
+fi
+
+# Check mount detection
+echo -n "Checking mount detection... "
+if docker exec $CONTAINER_NAME mount >/dev/null 2>&1; then
+    MOUNT_COUNT=$(docker exec $CONTAINER_NAME mount | grep -E 'nfs|cifs|smb' | wc -l)
+    if [ "$MOUNT_COUNT" -gt 0 ]; then
+        echo "OK ($MOUNT_COUNT network mounts found)"
+        HAVE_MOUNTS=true
+    else
+        echo "OK (no network mounts)"
+    fi
+else
+    echo "WARNING - Cannot check mounts"
 fi
 
 echo ""
@@ -166,8 +255,16 @@ save_output "docker_top.txt" "docker top $CONTAINER_NAME"
 save_output "docker_events.txt" "docker events --since 48h --until now --filter container=$CONTAINER_NAME 2>/dev/null | tail -500"
 
 # Get container's cgroup info for resource limits
-save_output "cgroup_memory.txt" "cat /sys/fs/cgroup/memory/docker/*/memory.* 2>/dev/null | head -100"
-save_output "cgroup_cpu.txt" "cat /sys/fs/cgroup/cpu/docker/*/cpu.* 2>/dev/null | head -100"
+# Check cgroup version and get memory/cpu stats
+if [ -d "/sys/fs/cgroup/memory" ]; then
+    # cgroup v1
+    save_output "cgroup_memory.txt" "cat /sys/fs/cgroup/memory/docker/*/memory.* 2>/dev/null | head -100"
+    save_output "cgroup_cpu.txt" "cat /sys/fs/cgroup/cpu/docker/*/cpu.* 2>/dev/null | head -100"
+else
+    # cgroup v2 (unified hierarchy)
+    save_output "cgroup_memory.txt" "find /sys/fs/cgroup -name 'memory.*' -type f 2>/dev/null | xargs cat 2>/dev/null | head -100"
+    save_output "cgroup_cpu.txt" "find /sys/fs/cgroup -name 'cpu.*' -type f 2>/dev/null | xargs cat 2>/dev/null | head -100"
+fi
 
 echo ""
 echo "=== Collecting System Logs ==="
@@ -206,25 +303,33 @@ fi
 save_output "proc_limits.txt" "docker exec $CONTAINER_NAME cat /proc/1/limits 2>/dev/null"
 
 # Check for file descriptor exhaustion
-save_output "fd_count.txt" "docker exec $CONTAINER_NAME bash -c 'ls /proc/*/fd 2>/dev/null | wc -l' 2>/dev/null"
+save_output "fd_count.txt" "docker exec $CONTAINER_NAME sh -c 'ls /proc/*/fd 2>/dev/null | wc -l' 2>/dev/null"
 
 # Check network connections
-save_output "netstat.txt" "docker exec $CONTAINER_NAME netstat -tulpn 2>/dev/null || docker exec $CONTAINER_NAME ss -tulpn 2>/dev/null"
+# Check network connections
+# Since we can't run netstat inside the Plex container, get raw network data
+save_output "netstat.txt" "docker exec $CONTAINER_NAME sh -c 'echo \"Active Internet connections (TCP and UDP)\"; echo \"Proto Local Address           Foreign Address         State\"; cat /proc/net/tcp 2>/dev/null | tail -n +2 | head -20; cat /proc/net/udp 2>/dev/null | tail -n +2 | head -20' || echo 'Unable to get network info'"
 
 echo ""
 echo "=== Checking GPU/Hardware Transcoding ==="
 
 # GPU and hardware transcoding checks (MAJOR crash cause)
-save_output "gpu_devices.txt" "docker exec $CONTAINER_NAME ls -la /dev/dri 2>/dev/null"
+if [ "$HAVE_GPU" = "true" ]; then
+    save_output "gpu_devices.txt" "docker exec $CONTAINER_NAME ls -la /dev/dri 2>/dev/null"
+    save_output "nvidia_smi.txt" "docker exec $CONTAINER_NAME nvidia-smi 2>/dev/null || echo 'No NVIDIA GPU'"
+else
+    echo "No GPU devices" > "$OUTPUT_DIR/gpu_devices.txt"
+    echo "No NVIDIA GPU" > "$OUTPUT_DIR/nvidia_smi.txt"
+fi
+
 save_output "gpu_errors.txt" "dmesg | grep -i 'i915\|nvidia\|nouveau\|amdgpu\|vaapi\|vdpau\|nvenc\|qsv' | tail -100"
-save_output "nvidia_smi.txt" "docker exec $CONTAINER_NAME nvidia-smi 2>/dev/null || echo 'No NVIDIA GPU'"
 
 echo ""
 echo "=== Checking Network Mounts ==="
 
 # Network mount checks (SECOND most common crash cause)
 save_output "mount_status.txt" "docker exec $CONTAINER_NAME mount | grep -E 'nfs|cifs|smb'"
-save_output "mount_hang_test.txt" "docker exec $CONTAINER_NAME timeout 2 bash -c 'mount | grep -E \"nfs|cifs|smb\" | cut -d\" \" -f3 | head -5 | xargs -I {} ls {} 2>&1 | head -10'"
+save_output "mount_hang_test.txt" "docker exec $CONTAINER_NAME sh -c 'for mp in \$(mount | grep -E \"nfs|cifs|smb\" | cut -d\" \" -f3 | head -5); do ls \$mp 2>&1 | head -2; done' 2>/dev/null"
 save_output "mount_errors.txt" "dmesg | grep -i 'nfs.*not responding\|cifs.*error\|smb.*timeout' | tail -50"
 
 echo ""
@@ -242,7 +347,7 @@ echo "=== Checking Disk Space ==="
 
 # Check transcode directory space (common crash cause)
 save_output "transcode_space.txt" "docker exec $CONTAINER_NAME df -h /transcode /tmp /dev/shm /config 2>/dev/null"
-save_output "database_sizes.txt" "docker exec $CONTAINER_NAME find /config -name '*.db' -exec ls -lah {} \; 2>/dev/null | head -20"
+save_output "database_sizes.txt" "docker exec $CONTAINER_NAME sh -c 'DB_DIR=\"/config/Library/Application Support/Plex Media Server/Plug-in Support/Databases\"; if [ -d \"\$DB_DIR\" ]; then ls -lah \"\$DB_DIR\"/*.db* 2>/dev/null; else find /config -maxdepth 5 -name \"*.db\" -exec ls -lah {} \\; 2>/dev/null; fi' | head -20"
 
 echo ""
 echo "=== Collecting Plex Logs ==="
@@ -253,28 +358,44 @@ if [ -z "$PLEX_LOGS_DIR" ]; then
     echo "Could not find Plex logs directory" > "$OUTPUT_DIR/plex_logs_error.txt"
 else
     echo "Copying Plex logs from: $PLEX_LOGS_DIR"
-    # Copy recent Plex logs from container (last 48 hours)
-    docker exec $CONTAINER_NAME bash -c "cd '$PLEX_LOGS_DIR' 2>/dev/null && find . -name '*.log' -mtime -2 -exec tar czf - {} + 2>/dev/null" > "$OUTPUT_DIR/plex_logs.tar.gz" 2>&1
+    # Copy Plex logs from container to temp dir, then tar them
+    TEMP_LOG_DIR="/tmp/plex_logs_$$"
+    docker cp "$CONTAINER_NAME:$PLEX_LOGS_DIR/." "$TEMP_LOG_DIR" 2>/dev/null
+    if [ -d "$TEMP_LOG_DIR" ]; then
+        # Get absolute path for OUTPUT_DIR before changing directory
+        ABS_OUTPUT_DIR="$(cd "$(dirname "$OUTPUT_DIR")" && pwd)/$(basename "$OUTPUT_DIR")"
+        cd "$TEMP_LOG_DIR" && tar czf "$ABS_OUTPUT_DIR/plex_logs.tar.gz" *.log 2>/dev/null
+        cd - > /dev/null
+        rm -rf "$TEMP_LOG_DIR"
+    fi
     if [ ! -s "$OUTPUT_DIR/plex_logs.tar.gz" ]; then
         echo "No recent logs (last 48h), getting all logs..."
         # Try getting ANY logs as fallback
-        docker exec $CONTAINER_NAME bash -c "cd '$PLEX_LOGS_DIR' 2>/dev/null && tar czf - *.log 2>/dev/null" > "$OUTPUT_DIR/plex_logs_all.tar.gz" 2>&1
+        echo "Unable to collect Plex logs" > "$OUTPUT_DIR/plex_logs.tar.gz"
     fi
 fi
 
 # Get Plex crash reports
 echo "Checking for Plex crash reports..."
-docker exec $CONTAINER_NAME bash -c "find '/config/Library/Application Support/Plex Media Server/Crash Reports' -type f -mtime -7 -exec tar czf - {} + 2>/dev/null" > "$OUTPUT_DIR/plex_crash_reports.tar.gz" 2>/dev/null || true
+CRASH_DIR="/config/Library/Application Support/Plex Media Server/Crash Reports"
+if docker exec $CONTAINER_NAME test -d "$CRASH_DIR" 2>/dev/null; then
+    TEMP_CRASH_DIR="/tmp/plex_crash_$$"
+    docker cp "$CONTAINER_NAME:$CRASH_DIR" "$TEMP_CRASH_DIR" 2>/dev/null
+    if [ -d "$TEMP_CRASH_DIR" ]; then
+        tar czf "$OUTPUT_DIR/plex_crash_reports.tar.gz" -C "/tmp" "$(basename "$TEMP_CRASH_DIR")" 2>/dev/null
+        rm -rf "$TEMP_CRASH_DIR"
+    fi
+fi
 
-# Also check for system crash dumps and core files
+# Also check for system crash dumps and core files (only in likely locations)
 echo "Checking for system crash dumps..."
-docker exec $CONTAINER_NAME find / -name "core.*" -o -name "*.dmp" -o -name "*.crash" 2>/dev/null | head -20 > "$OUTPUT_DIR/crash_files.txt"
+docker exec $CONTAINER_NAME find /config /tmp /var/crash /var/core -maxdepth 3 \( -name "core.*" -o -name "*.dmp" -o -name "*.crash" \) 2>/dev/null | head -20 > "$OUTPUT_DIR/crash_files.txt" || true
 
 # Check IPv6 issues (causes hangs)
 save_output "ipv6_disabled.txt" "docker exec $CONTAINER_NAME cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null"
 
 # Check for active library scan
-save_output "active_scan.txt" "docker exec $CONTAINER_NAME pgrep -fa 'Plex Media Scanner' 2>/dev/null"
+save_output "active_scan.txt" "docker exec $CONTAINER_NAME sh -c 'ps aux 2>/dev/null | grep \"Plex Media Scanner\" | grep -v grep' 2>/dev/null"
 
 echo ""
 echo "=== Analyzing for Common Issues ==="
@@ -474,11 +595,15 @@ docker exec $CONTAINER_NAME ps aux 2>/dev/null | grep -E "D\s+|Z\s+" >> "$ANALYS
 # Check for stuck threads
 echo "" >> "$ANALYSIS_FILE"
 echo "=== Thread Analysis ===" >> "$ANALYSIS_FILE"
-docker exec $CONTAINER_NAME bash -c "for pid in \$(pgrep -f 'Plex'); do echo \"PID \$pid:\"; cat /proc/\$pid/stack 2>/dev/null | head -20; done" >> "$ANALYSIS_FILE" 2>/dev/null
+# Get stack traces for Plex processes
+for pid in $(docker exec $CONTAINER_NAME sh -c 'ps aux | grep Plex | grep -v grep' 2>/dev/null | awk '{print $2}'); do
+    echo "PID $pid:" >> "$ANALYSIS_FILE"
+    docker exec $CONTAINER_NAME cat "/proc/$pid/stack" 2>/dev/null | head -20 >> "$ANALYSIS_FILE" 2>/dev/null
+done
 
 # Check file handles and limits
-FD_COUNT=$(docker exec $CONTAINER_NAME bash -c 'ls /proc/*/fd 2>/dev/null | wc -l' 2>/dev/null)
-FD_LIMIT=$(docker exec $CONTAINER_NAME bash -c 'cat /proc/1/limits | grep "open files" | awk "{print \$4}"' 2>/dev/null)
+FD_COUNT=$(docker exec $CONTAINER_NAME sh -c 'ls /proc/*/fd 2>/dev/null | wc -l' 2>/dev/null)
+FD_LIMIT=$(docker exec $CONTAINER_NAME sh -c 'cat /proc/1/limits | grep "open files"' 2>/dev/null | awk '{print $4}')
 if [ ! -z "$FD_COUNT" ] && [ ! -z "$FD_LIMIT" ]; then
     if command -v bc &> /dev/null; then
         FD_PERCENT=$(echo "scale=2; $FD_COUNT * 100 / $FD_LIMIT" | bc 2>/dev/null)
@@ -495,16 +620,16 @@ fi
 # Check for strace/ltrace output if process is hung
 echo "" >> "$ANALYSIS_FILE"
 echo "=== Checking for hung process activity ===" >> "$ANALYSIS_FILE"
-PLEX_PID=$(docker exec $CONTAINER_NAME pgrep -f "Plex Media Server" | head -1 2>/dev/null)
+PLEX_PID=$(docker exec $CONTAINER_NAME sh -c 'ps aux | grep "Plex Media Server" | grep -v grep | head -1' 2>/dev/null | awk '{print $2}')
 if [ ! -z "$PLEX_PID" ]; then
     echo "Attempting to trace main Plex process (PID: $PLEX_PID)..." >> "$ANALYSIS_FILE"
-    timeout 2 docker exec $CONTAINER_NAME strace -p $PLEX_PID -c 2>&1 | head -30 >> "$ANALYSIS_FILE" 2>/dev/null || echo "Could not trace process (this is normal if running)" >> "$ANALYSIS_FILE"
+    echo "Process tracing skipped (strace not available in container)" >> "$ANALYSIS_FILE"
 fi
 
 # Check if library scan was active during issues
 echo "" >> "$ANALYSIS_FILE"
 echo "=== Library Scanner Check ===" >> "$ANALYSIS_FILE"
-if docker exec $CONTAINER_NAME pgrep -f "Plex Media Scanner" &>/dev/null; then
+if docker exec $CONTAINER_NAME sh -c 'ps aux | grep "Plex Media Scanner" | grep -v grep' &>/dev/null; then
     echo "⚠️  Active library scan detected - this can cause hangs/crashes" | tee -a "$ANALYSIS_FILE"
     docker exec $CONTAINER_NAME ps aux | grep "Plex Media Scanner" >> "$ANALYSIS_FILE"
     ISSUES_FOUND=1
