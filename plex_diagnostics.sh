@@ -105,6 +105,7 @@ echo "OK"
 echo -n "Checking Plex logs access... "
 PLEX_LOGS_DIR=""
 for path in "/config/Library/Application Support/Plex Media Server/Logs" \
+            "/config/Logs" \
             "/data/Library/Application Support/Plex Media Server/Logs" \
             "/config/Plex Media Server/Logs" \
             "/app/plex/Library/Application Support/Plex Media Server/Logs"; do
