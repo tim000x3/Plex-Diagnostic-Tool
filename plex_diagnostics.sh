@@ -109,6 +109,7 @@ for path in "/config/Library/Application Support/Plex Media Server/Logs" \
             "/data/Library/Application Support/Plex Media Server/Logs" \
             "/config/Plex Media Server/Logs" \
             "/app/plex/Library/Application Support/Plex Media Server/Logs"; do
+    # Just check if directory exists - docker cp will handle permissions
     if docker exec $CONTAINER_NAME test -d "$path" 2>/dev/null; then
         PLEX_LOGS_DIR="$path"
         break
@@ -119,10 +120,11 @@ if [ -z "$PLEX_LOGS_DIR" ]; then
     echo "WARNING"
     echo "  Could not find Plex logs directory - will continue without Plex logs"
 else
-    # Check if there are actually any logs
+    # Try to count logs - this might fail due to permissions but that's OK
+    # We'll still try to copy them with docker cp which has elevated privileges
     LOG_COUNT=$(docker exec $CONTAINER_NAME find "$PLEX_LOGS_DIR" -name "*.log" 2>/dev/null | wc -l)
     if [ "$LOG_COUNT" -eq 0 ]; then
-        echo "WARNING - Found directory but no log files"
+        echo "OK (found directory at $PLEX_LOGS_DIR)"
     else
         echo "OK ($LOG_COUNT log files found at $PLEX_LOGS_DIR)"
     fi
@@ -358,21 +360,33 @@ if [ -z "$PLEX_LOGS_DIR" ]; then
     echo "Skipping Plex logs (directory not found during validation)"
     echo "Could not find Plex logs directory" > "$OUTPUT_DIR/plex_logs_error.txt"
 else
-    echo "Copying Plex logs from: $PLEX_LOGS_DIR"
+    echo "Attempting to copy Plex logs from: $PLEX_LOGS_DIR"
     # Copy Plex logs from container to temp dir, then tar them
     TEMP_LOG_DIR="/tmp/plex_logs_$$"
-    docker cp "$CONTAINER_NAME:$PLEX_LOGS_DIR/." "$TEMP_LOG_DIR" 2>/dev/null
-    if [ -d "$TEMP_LOG_DIR" ]; then
-        # Get absolute path for OUTPUT_DIR before changing directory
-        ABS_OUTPUT_DIR="$(cd "$(dirname "$OUTPUT_DIR")" && pwd)/$(basename "$OUTPUT_DIR")"
-        cd "$TEMP_LOG_DIR" && tar czf "$ABS_OUTPUT_DIR/plex_logs.tar.gz" *.log 2>/dev/null
-        cd - > /dev/null
+    COPY_ERROR="/tmp/copy_error_$$"
+    
+    # Try to copy with error capture
+    if docker cp "$CONTAINER_NAME:$PLEX_LOGS_DIR/." "$TEMP_LOG_DIR" 2>"$COPY_ERROR"; then
+        if [ -d "$TEMP_LOG_DIR" ] && [ "$(ls -A "$TEMP_LOG_DIR" 2>/dev/null)" ]; then
+            # Get absolute path for OUTPUT_DIR before changing directory
+            ABS_OUTPUT_DIR="$(cd "$(dirname "$OUTPUT_DIR")" && pwd)/$(basename "$OUTPUT_DIR")"
+            cd "$TEMP_LOG_DIR" && tar czf "$ABS_OUTPUT_DIR/plex_logs.tar.gz" *.log 2>/dev/null
+            cd - > /dev/null
+            echo "Successfully collected Plex logs"
+        else
+            echo "WARNING: Directory copied but appears empty"
+        fi
         rm -rf "$TEMP_LOG_DIR"
+    else
+        echo "WARNING: Failed to copy Plex logs from $PLEX_LOGS_DIR"
+        echo "Error: $(cat "$COPY_ERROR" 2>/dev/null | head -1)"
+        echo "Failed to copy Plex logs from $PLEX_LOGS_DIR" > "$OUTPUT_DIR/plex_logs_error.txt"
     fi
+    
+    rm -f "$COPY_ERROR"
+    
     if [ ! -s "$OUTPUT_DIR/plex_logs.tar.gz" ]; then
-        echo "No recent logs (last 48h), getting all logs..."
-        # Try getting ANY logs as fallback
-        echo "Unable to collect Plex logs" > "$OUTPUT_DIR/plex_logs.tar.gz"
+        echo "Unable to collect Plex logs" > "$OUTPUT_DIR/plex_logs_error.txt"
     fi
 fi
 
